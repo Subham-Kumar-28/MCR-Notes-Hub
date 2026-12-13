@@ -1,0 +1,6 @@
+{
+  "name": "MCR Notes Hub",
+  "description": "A student-first learning space for Marwari College, Ranchi offering semester-wise notes, study resources, previous year question papers, practical files, faculty directory, and admin management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
