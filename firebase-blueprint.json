@@ -368,6 +368,29 @@
         }
       },
       "required": ["totalStudents", "totalDownloads", "updatedAt"]
+    },
+    "SiteConfig": {
+      "title": "SiteConfig",
+      "description": "Permanent public site configuration (Admin LinkedIn profile and Aurora Glow theme settings).",
+      "type": "object",
+      "properties": {
+        "adminLinkedInUrl": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "adminLinkedInHandle": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "auroraSettings": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["adminLinkedInUrl", "adminLinkedInHandle", "auroraSettings", "updatedAt"]
     }
   },
   "firestore": {
@@ -406,6 +429,10 @@
     "/stats/{statId}": {
       "schema": { "$ref": "#/entities/PublicStats" },
       "description": "Public aggregate counts (document ID 'public') updated atomically on registration/download or by admin."
+    },
+    "/siteConfig/{configId}": {
+      "schema": { "$ref": "#/entities/SiteConfig" },
+      "description": "Permanent public site settings (document ID 'public') readable publicly and writable only by admins."
     }
   }
 }

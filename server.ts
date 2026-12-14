@@ -1,29 +1,65 @@
 import 'dotenv/config';
-import express, { Request, Response, NextFunction } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
-import { getAuth, DecodedIdToken } from 'firebase-admin/auth';
-import firebaseConfig from './firebase-applet-config.json';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import {
   AuthRateLimiter,
   buildAdminPublicProfile,
-  PublicStudentProfile,
+  derivePersistentSessionSecret,
+  parseCookieHeader,
+  PERSISTENT_SESSION_TTL_SECONDS,
+  type PublicStudentProfile,
   signSessionToken,
   StudentAuthStore,
   verifySessionToken,
-} from './src/server/studentAuthStore';
-import { CatalogStore } from './src/server/catalogStore';
-import { normalizeLinkedInProfile } from './src/utils/academicUtils';
+} from './src/server/studentAuthStore.ts';
+import { CatalogStore } from './src/server/catalogStore.ts';
+import { normalizeLinkedInProfile } from './src/utils/academicUtils.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.cwd();
-const NOTES_STORAGE_DIR = path.resolve(ROOT_DIR, 'storage', 'notes');
-const TEACHERS_STORAGE_DIR = path.resolve(ROOT_DIR, 'storage', 'teachers');
-const AUTH_STORE_FILE = path.resolve(ROOT_DIR, 'storage', 'auth-store.json');
-const CATALOG_STORE_FILE = path.resolve(ROOT_DIR, 'storage', 'catalog-store.json');
+const SESSION_COOKIE_NAME = 'mcr_session';
+
+function resolveStorageRoot(): string {
+  const preferred = path.resolve(ROOT_DIR, 'storage');
+  try {
+    fs.mkdirSync(preferred, { recursive: true });
+    fs.accessSync(preferred, fs.constants.W_OK);
+    return preferred;
+  } catch {
+    const fallback = path.join(os.tmpdir(), 'mcr-notes-hub-storage');
+    fs.mkdirSync(fallback, { recursive: true });
+    return fallback;
+  }
+}
+
+interface FirebaseAppletConfigLite {
+  projectId?: string;
+  appId?: string;
+  apiKey?: string;
+}
+
+function loadFirebaseAppletConfig(): FirebaseAppletConfigLite {
+  try {
+    const cfgPath = path.resolve(ROOT_DIR, 'firebase-applet-config.json');
+    return JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfigLite;
+  } catch {
+    return {
+      projectId: process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT,
+    };
+  }
+}
+
+const STORAGE_ROOT = resolveStorageRoot();
+const NOTES_STORAGE_DIR = path.resolve(STORAGE_ROOT, 'notes');
+const TEACHERS_STORAGE_DIR = path.resolve(STORAGE_ROOT, 'teachers');
+const AUTH_STORE_FILE = path.resolve(STORAGE_ROOT, 'auth-store.json');
+const CATALOG_STORE_FILE = path.resolve(STORAGE_ROOT, 'catalog-store.json');
 
 fs.mkdirSync(NOTES_STORAGE_DIR, { recursive: true });
 fs.mkdirSync(TEACHERS_STORAGE_DIR, { recursive: true });
@@ -32,17 +68,63 @@ const studentAuthStore = new StudentAuthStore(AUTH_STORE_FILE);
 const catalogStore = new CatalogStore(CATALOG_STORE_FILE);
 const authRateLimiter = new AuthRateLimiter(25, 15 * 60 * 1000);
 const feedbackRateLimiter = new AuthRateLimiter(15, 15 * 60 * 1000);
-const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
 // Initialize Firebase Admin purely for cryptographic ID token verification (requires no IAM role)
+const firebaseAppletCfg = loadFirebaseAppletConfig();
+const firebaseProjectId = firebaseAppletCfg.projectId;
 const adminApp = getApps().length
   ? getApp()
-  : initializeApp({ projectId: firebaseConfig.projectId });
+  : initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
 const adminAuth = getAuth(adminApp);
 
 const DEFAULT_ADMIN_EMAIL = 'myselfsubhamkumar@gmail.com';
 function getPrimaryAdminEmail(): string {
   return process.env.ADMIN_EMAIL?.trim().toLowerCase() || DEFAULT_ADMIN_EMAIL;
+}
+
+const SESSION_SECRET = derivePersistentSessionSecret({
+  envSessionSecret: process.env.SESSION_SECRET,
+  firebaseProjectId: firebaseAppletCfg.projectId,
+  firebaseAppId: firebaseAppletCfg.appId,
+  firebaseApiKey: firebaseAppletCfg.apiKey,
+  primaryAdminEmail: getPrimaryAdminEmail(),
+  envAdminPassword: process.env.ADMIN_PASSWORD,
+});
+
+function isSecureRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const forwarded = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return forwarded.split(',')[0]?.trim() === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${PERSISTENT_SESSION_TTL_SECONDS}`,
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function getAuthorizedAdminEmails(): Set<string> {
@@ -120,15 +202,21 @@ interface AuthRequest extends Request {
   serverAdmin?: PublicStudentProfile;
 }
 
-async function requireVerifiedAuth(req: AuthRequest, res: Response, next: NextFunction) {
+function extractRequestAuthToken(req: Request): string | null {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required. Please log in to access study materials.' });
-    return;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice('Bearer '.length).trim();
+    if (bearer) return bearer;
   }
-  const token = authHeader.slice('Bearer '.length).trim();
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  return cookieToken || null;
+}
+
+async function requireVerifiedAuth(req: AuthRequest, res: Response, next: NextFunction) {
+  const token = extractRequestAuthToken(req);
   if (!token) {
-    res.status(401).json({ error: 'Missing authentication token.' });
+    res.status(401).json({ error: 'Authentication required. Please log in to access study materials.' });
     return;
   }
 
@@ -141,8 +229,7 @@ async function requireVerifiedAuth(req: AuthRequest, res: Response, next: NextFu
     }
 
     if (payload.role === 'admin') {
-      const status = studentAuthStore.getAdminSetupStatus(process.env.ADMIN_PASSWORD);
-      if (!status.adminPasswordConfigured || !getAuthorizedAdminEmails().has(payload.email.toLowerCase())) {
+      if (!getAuthorizedAdminEmails().has(payload.email.toLowerCase())) {
         res.status(403).json({ error: 'Administrator session is not authorized.' });
         return;
       }
@@ -151,12 +238,27 @@ async function requireVerifiedAuth(req: AuthRequest, res: Response, next: NextFu
       return;
     }
 
-    const activeStudent = studentAuthStore.getActiveStudentByUid(payload.uid);
-    if (!activeStudent) {
-      res.status(403).json({ error: 'Student account is inactive or no longer exists.' });
+    const existingStudent = studentAuthStore.getStudentByUid(payload.uid);
+    if (existingStudent) {
+      if (existingStudent.status !== 'active') {
+        res.status(403).json({ error: 'Student account is inactive or suspended.' });
+        return;
+      }
+      req.serverStudent = existingStudent;
+      next();
       return;
     }
-    req.serverStudent = activeStudent;
+
+    // If the container restarted and local auth-store.json was fresh, preserve the cryptographically verified student session
+    const synced = studentAuthStore.syncExternalStudent({
+      uid: payload.uid,
+      email: payload.email,
+      fullName: payload.fullName || payload.email.split('@')[0] || 'MCR Student',
+      departmentId: payload.departmentId || 'bsc-aiml',
+      semester: payload.semester || 1,
+      authProvider: 'email-password',
+    });
+    req.serverStudent = synced.student;
     next();
     return;
   }
@@ -203,8 +305,13 @@ const photoUpload = multer({
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
+
+  app.get('/health', (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
 
   app.use('/api', (_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -319,6 +426,7 @@ async function startServer() {
       { uid: result.profile.uid, email: result.profile.email, role: 'admin' },
       SESSION_SECRET
     );
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, isAdmin: true, profile: result.profile });
   });
 
@@ -352,9 +460,17 @@ async function startServer() {
     }
 
     const token = signSessionToken(
-      { uid: result.student.uid, email: result.student.email, role: 'student' },
+      {
+        uid: result.student.uid,
+        email: result.student.email,
+        role: 'student',
+        fullName: result.student.fullName,
+        departmentId: result.student.departmentId,
+        semester: result.student.semester,
+      },
       SESSION_SECRET
     );
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, isAdmin: false, profile: result.student });
   });
 
@@ -386,6 +502,7 @@ async function startServer() {
         { uid: adminRes.profile.uid, email: adminRes.profile.email, role: 'admin' },
         SESSION_SECRET
       );
+      setSessionCookie(req, res, token);
       res.json({ token, isAdmin: true, profile: adminRes.profile });
       return;
     }
@@ -397,15 +514,136 @@ async function startServer() {
     }
 
     const token = signSessionToken(
-      { uid: result.student.uid, email: result.student.email, role: 'student' },
+      {
+        uid: result.student.uid,
+        email: result.student.email,
+        role: 'student',
+        fullName: result.student.fullName,
+        departmentId: result.student.departmentId,
+        semester: result.student.semester,
+      },
       SESSION_SECRET
     );
+    setSessionCookie(req, res, token);
     res.json({ token, isAdmin: false, profile: result.student });
   });
 
-  // Server-side verified session & role inspection
+  // Explicit logout clears persistent HttpOnly session cookie
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // Silent session restoration endpoint (returns 200 { authenticated: false } for guests so browser console stays clean)
+  app.get('/api/auth/session', async (req: AuthRequest, res: Response) => {
+    const token = extractRequestAuthToken(req);
+    if (!token) {
+      res.json({ authenticated: false });
+      return;
+    }
+
+    if (token.startsWith('mcr1.')) {
+      const payload = verifySessionToken(token, SESSION_SECRET);
+      if (!payload) {
+        clearSessionCookie(req, res);
+        res.json({ authenticated: false });
+        return;
+      }
+
+      if (payload.role === 'admin') {
+        if (!getAuthorizedAdminEmails().has(payload.email.toLowerCase())) {
+          clearSessionCookie(req, res);
+          res.json({ authenticated: false });
+          return;
+        }
+        const adminProfile = buildAdminPublicProfile(payload.email.toLowerCase());
+        const refreshedToken = signSessionToken(
+          { uid: adminProfile.uid, email: adminProfile.email, role: 'admin' },
+          SESSION_SECRET
+        );
+        setSessionCookie(req, res, refreshedToken);
+        res.json({
+          authenticated: true,
+          uid: adminProfile.uid,
+          email: adminProfile.email,
+          emailVerified: true,
+          phoneNumber: null,
+          isAdmin: true,
+          profile: adminProfile,
+          token: refreshedToken,
+        });
+        return;
+      }
+
+      let student = studentAuthStore.getStudentByUid(payload.uid);
+      if (student && student.status !== 'active') {
+        clearSessionCookie(req, res);
+        res.json({ authenticated: false });
+        return;
+      }
+      if (!student) {
+        student = studentAuthStore.syncExternalStudent({
+          uid: payload.uid,
+          email: payload.email,
+          fullName: payload.fullName || payload.email.split('@')[0] || 'MCR Student',
+          departmentId: payload.departmentId || 'bsc-aiml',
+          semester: payload.semester || 1,
+          authProvider: 'email-password',
+        }).student;
+      }
+      const refreshedToken = signSessionToken(
+        {
+          uid: student.uid,
+          email: student.email,
+          role: 'student',
+          fullName: student.fullName,
+          departmentId: student.departmentId,
+          semester: student.semester,
+        },
+        SESSION_SECRET
+      );
+      setSessionCookie(req, res, refreshedToken);
+      res.json({
+        authenticated: true,
+        uid: student.uid,
+        email: student.email,
+        emailVerified: true,
+        phoneNumber: student.phone || null,
+        isAdmin: false,
+        profile: student,
+        token: refreshedToken,
+      });
+      return;
+    }
+
+    try {
+      const decoded = await adminAuth.verifyIdToken(token);
+      const isVerified = decoded.email_verified === true || Boolean(decoded.phone_number);
+      if (!isVerified) {
+        res.json({ authenticated: false });
+        return;
+      }
+      res.json({
+        authenticated: true,
+        uid: decoded.uid,
+        email: decoded.email || null,
+        emailVerified: Boolean(decoded.email_verified),
+        phoneNumber: decoded.phone_number || null,
+        isAdmin: isFirebasePasswordAdmin(decoded),
+      });
+    } catch {
+      res.json({ authenticated: false });
+    }
+  });
+
+  // Server-side verified session & role inspection (with sliding persistent session renewal)
   app.get('/api/auth/me', requireVerifiedAuth, (req: AuthRequest, res) => {
     if (req.serverAdmin) {
+      const refreshedToken = signSessionToken(
+        { uid: req.serverAdmin.uid, email: req.serverAdmin.email, role: 'admin' },
+        SESSION_SECRET
+      );
+      setSessionCookie(req, res, refreshedToken);
       res.json({
         uid: req.serverAdmin.uid,
         email: req.serverAdmin.email,
@@ -413,10 +651,23 @@ async function startServer() {
         phoneNumber: null,
         isAdmin: true,
         profile: req.serverAdmin,
+        token: refreshedToken,
       });
       return;
     }
     if (req.serverStudent) {
+      const refreshedToken = signSessionToken(
+        {
+          uid: req.serverStudent.uid,
+          email: req.serverStudent.email,
+          role: 'student',
+          fullName: req.serverStudent.fullName,
+          departmentId: req.serverStudent.departmentId,
+          semester: req.serverStudent.semester,
+        },
+        SESSION_SECRET
+      );
+      setSessionCookie(req, res, refreshedToken);
       res.json({
         uid: req.serverStudent.uid,
         email: req.serverStudent.email,
@@ -424,6 +675,7 @@ async function startServer() {
         phoneNumber: req.serverStudent.phone || null,
         isAdmin: false,
         profile: req.serverStudent,
+        token: refreshedToken,
       });
       return;
     }
@@ -458,12 +710,80 @@ async function startServer() {
       res.status(404).json({ error: 'Student account not found.' });
       return;
     }
-    res.json({ profile: updated });
+    const refreshedToken = signSessionToken(
+      {
+        uid: updated.uid,
+        email: updated.email,
+        role: 'student',
+        fullName: updated.fullName,
+        departmentId: updated.departmentId,
+        semester: updated.semester,
+      },
+      SESSION_SECRET
+    );
+    setSessionCookie(req, res, refreshedToken);
+    res.json({ profile: updated, token: refreshedToken });
   });
 
-  // Server-auth student download history
+  // Sync verified Firebase student (Google Sign-In, Firebase Email, Phone OTP) into the Admin Database
+  app.post('/api/auth/sync-student', requireVerifiedAuth, (req: AuthRequest, res: Response) => {
+    if (req.serverAdmin) {
+      res.json({ student: req.serverAdmin, created: false });
+      return;
+    }
+    if (req.serverStudent) {
+      res.json({ student: req.serverStudent, created: false });
+      return;
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'Verified user session required.' });
+      return;
+    }
+
+    const tokenEmail = (req.user.email || '').trim().toLowerCase();
+    // Never register an authorized admin email as a normal student
+    if (tokenEmail && getAuthorizedAdminEmails().has(tokenEmail)) {
+      res.json({ student: null, created: false });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const providerFromToken = req.user.firebase?.sign_in_provider || 'firebase';
+    const rawProvider =
+      typeof body.authProvider === 'string' && body.authProvider.trim().length > 0
+        ? body.authProvider.trim()
+        : providerFromToken;
+
+    const synced = studentAuthStore.syncExternalStudent({
+      uid: req.user.uid,
+      fullName:
+        typeof body.fullName === 'string' && body.fullName.trim().length >= 2
+          ? body.fullName.trim()
+          : typeof req.user.name === 'string'
+          ? req.user.name
+          : undefined,
+      email: tokenEmail,
+      phone:
+        typeof body.phone === 'string' && body.phone.trim().length > 0
+          ? body.phone.trim()
+          : req.user.phone_number || '',
+      departmentId: typeof body.departmentId === 'string' ? body.departmentId : undefined,
+      semester: typeof body.semester === 'number' ? body.semester : Number(body.semester) || undefined,
+      authProvider: rawProvider,
+      photoUrl:
+        typeof req.user.picture === 'string' && req.user.picture.trim().length > 0
+          ? req.user.picture
+          : typeof body.photoUrl === 'string'
+          ? body.photoUrl
+          : undefined,
+    });
+
+    res.json(synced);
+  });
+
+  // Server-auth student download history (supports both server-auth and Firebase-synced students)
   app.get('/api/auth/downloads', requireVerifiedAuth, (req: AuthRequest, res: Response) => {
-    const uid = req.serverStudent?.uid || req.serverAdmin?.uid;
+    const uid = req.serverStudent?.uid || req.serverAdmin?.uid || req.user?.uid;
     if (!uid) {
       res.json({ downloads: [] });
       return;
@@ -472,9 +792,9 @@ async function startServer() {
   });
 
   app.post('/api/auth/downloads', requireVerifiedAuth, (req: AuthRequest, res: Response) => {
-    const uid = req.serverStudent?.uid || req.serverAdmin?.uid;
+    const uid = req.serverStudent?.uid || req.serverAdmin?.uid || req.user?.uid;
     if (!uid) {
-      res.status(400).json({ error: 'Firebase-authenticated downloads are logged in Firestore.' });
+      res.status(401).json({ error: 'Authentication required.' });
       return;
     }
     const body = (req.body || {}) as Record<string, unknown>;

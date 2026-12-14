@@ -29,6 +29,13 @@ import type {
   UserProfile,
 } from '../types';
 import { INITIAL_DEPARTMENTS, slugifyId } from '../utils/academicUtils';
+import { normalizeAuroraSettings, type AuroraSettings } from '../utils/auroraConfig';
+
+export interface FirestoreSiteConfig {
+  adminLinkedInUrl: string;
+  adminLinkedInHandle: string;
+  auroraSettings: AuroraSettings;
+}
 
 function generateRecordId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 10);
@@ -145,6 +152,59 @@ export function subscribePublicStats(
       }
     }
   );
+}
+
+export function subscribeSiteConfig(
+  onData: (cfg: FirestoreSiteConfig | null) => void
+): Unsubscribe {
+  const path = 'siteConfig/public';
+  return onSnapshot(
+    doc(db, 'siteConfig', 'public'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snap.data() as Partial<FirestoreSiteConfig>;
+      onData({
+        adminLinkedInUrl: typeof data.adminLinkedInUrl === 'string' ? data.adminLinkedInUrl : '',
+        adminLinkedInHandle: typeof data.adminLinkedInHandle === 'string' ? data.adminLinkedInHandle : '',
+        auroraSettings: normalizeAuroraSettings(data.auroraSettings),
+      });
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch {
+        onData(null);
+      }
+    }
+  );
+}
+
+export async function adminSaveSiteConfig(input: {
+  adminLinkedInUrl: string | null;
+  adminLinkedInHandle: string | null;
+  auroraSettings: AuroraSettings;
+}): Promise<void> {
+  const path = 'siteConfig/public';
+  const normalizedAurora = normalizeAuroraSettings(input.auroraSettings);
+  try {
+    await setDoc(doc(db, 'siteConfig', 'public'), {
+      adminLinkedInUrl: (input.adminLinkedInUrl || '').trim().slice(0, 200),
+      adminLinkedInHandle: (input.adminLinkedInHandle || '').trim().slice(0, 100),
+      auroraSettings: {
+        enabled: normalizedAurora.enabled,
+        preset: normalizedAurora.preset,
+        darkIntensity: Math.trunc(normalizedAurora.darkIntensity),
+        lightIntensity: Math.trunc(normalizedAurora.lightIntensity),
+        motionSpeed: normalizedAurora.motionSpeed,
+      },
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
 }
 
 export async function getUserProfile(uid: string): Promise<UserProfile | null> {

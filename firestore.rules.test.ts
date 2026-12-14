@@ -44,3 +44,12 @@ test('Dirty Dozen protections: no self-assigned admin role, shadow field guards,
   assert.match(rulesContent, /incoming\(\)\.downloadCount == existing\(\)\.downloadCount \+ 1/);
   assert.match(rulesContent, /existsAfter\(\/databases\/\$\(database\)\/documents\/users\/\$\(request\.auth\.uid\)\)/);
 });
+
+test('siteConfig collection enforces public get on public doc and strict admin-only writes', () => {
+  const siteConfigBlock = rulesContent.match(/match \/siteConfig\/\{configId\}[\s\S]*?\}\s*\}\s*$/)?.[0] ?? '';
+  assert.match(siteConfigBlock, /allow get: if configId == 'public';/);
+  assert.match(siteConfigBlock, /allow list: if false;/);
+  assert.match(siteConfigBlock, /allow create: if configId == 'public' &&\s*isAdmin\(\)/);
+  assert.match(siteConfigBlock, /allow update: if configId == 'public' &&\s*isAdmin\(\)/);
+  assert.match(siteConfigBlock, /allow delete: if false;/);
+});

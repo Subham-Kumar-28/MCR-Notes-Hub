@@ -18,10 +18,12 @@ import { ContactPage } from './pages/ContactPage';
 import { StudentDashboardPage } from './pages/StudentDashboardPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import {
+  adminSaveSiteConfig,
   recordNoteDownload,
   subscribeDepartments,
   subscribeNotes,
   subscribePublicStats,
+  subscribeSiteConfig,
   subscribeSubjects,
   subscribeTeachers,
 } from './lib/firestoreService';
@@ -139,20 +141,30 @@ function NotesHubShell() {
         window.clearTimeout(auroraSaveTimerRef.current);
       }
       auroraSaveTimerRef.current = window.setTimeout(() => {
-        void adminServerUpdateAuroraSettings(normalized)
-          .then((saved) => {
+        const persistPromises: Promise<unknown>[] = [
+          adminServerUpdateAuroraSettings(normalized).then((saved) => {
             setAuroraSettings(normalizeAuroraSettings(saved));
             setServerConfig((prev) => ({ ...prev, auroraSettings: normalizeAuroraSettings(saved) }));
-          })
-          .catch((err) => {
-            showToast(
-              err instanceof Error ? err.message : 'Failed to save Aurora Glow settings.',
-              'error'
-            );
-          });
+          }),
+        ];
+        if (authSource === 'firebase') {
+          persistPromises.push(
+            adminSaveSiteConfig({
+              adminLinkedInUrl: serverConfig.adminLinkedInUrl,
+              adminLinkedInHandle: serverConfig.adminLinkedInHandle,
+              auroraSettings: normalized,
+            }).catch(() => undefined)
+          );
+        }
+        void Promise.all(persistPromises).catch((err) => {
+          showToast(
+            err instanceof Error ? err.message : 'Failed to save Aurora Glow settings.',
+            'error'
+          );
+        });
       }, 220);
     },
-    [isAdmin]
+    [authSource, isAdmin, serverConfig.adminLinkedInHandle, serverConfig.adminLinkedInUrl]
   );
 
   const refreshServerCatalog = React.useCallback(() => {
@@ -169,14 +181,25 @@ function NotesHubShell() {
     const u3 = subscribeNotes(setFirestoreNotes);
     const u4 = subscribeTeachers(setFirestoreTeachers);
     const u5 = subscribePublicStats(setStats);
+    const u6 = subscribeSiteConfig((fsCfg) => {
+      if (!fsCfg) return;
+      setServerConfig((prev) => ({
+        ...prev,
+        adminLinkedInUrl: fsCfg.adminLinkedInUrl || prev.adminLinkedInUrl,
+        adminLinkedInHandle: fsCfg.adminLinkedInHandle || prev.adminLinkedInHandle,
+        auroraSettings: fsCfg.auroraSettings,
+      }));
+      setAuroraSettings(normalizeAuroraSettings(fsCfg.auroraSettings));
+    });
     return () => {
       u1();
       u2();
       u3();
       u4();
       u5();
+      u6();
     };
-  }, [refreshServerCatalog]);
+  }, [refreshServerCatalog, refreshServerConfig]);
 
   const dbDepartments = useMemo(() => {
     const map = new Map<string, Department>();

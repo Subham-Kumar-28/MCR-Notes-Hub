@@ -36,6 +36,9 @@ export interface UserProfile {
   role: 'student' | 'admin';
   status: 'active' | 'suspended';
   authProvider: string;
+  photoUrl?: string;
+  lastLoginAt?: string;
+  downloadCount?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

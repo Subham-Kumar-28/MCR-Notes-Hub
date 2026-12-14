@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { CheckCircle2, ExternalLink, Linkedin, Lock, Mail, MessageSquare, Send } from 'lucide-react';
+import { CheckCircle2, ExternalLink, Globe, Linkedin, Lock, Mail, MessageSquare, Send } from 'lucide-react';
 import type { PublicServerConfig } from '../types';
 import { submitPrivateFeedback } from '../lib/firestoreService';
 import { serverSubmitPrivateFeedback } from '../lib/fileApi';
 import { validateEmailAddress } from '../utils/academicUtils';
 import { useAuth } from '../context/AuthContext';
+import { ADMIN_PORTFOLIO_URL } from '../components/Footer';
 
 interface ContactPageProps {
   serverConfig: PublicServerConfig;
@@ -270,6 +271,17 @@ export const ContactPage: React.FC<ContactPageProps> = ({ serverConfig }) => {
                   </span>
                 </p>
               )}
+              <a
+                href={ADMIN_PORTFOLIO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="contact-admin-portfolio-link"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-violet-500/35 bg-violet-500/10 px-5 py-3 text-sm font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 transition-colors"
+              >
+                <Globe className="h-4 w-4" />
+                Admin&apos;s Portfolio
+                <ExternalLink className="h-3.5 w-3.5 opacity-80" />
+              </a>
             </div>
           </div>
 

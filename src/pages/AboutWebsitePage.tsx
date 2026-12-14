@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { ArrowRight, BookOpen, CheckCircle2, Compass, ShieldCheck } from 'lucide-react';
+import { ArrowRight, BookOpen, CheckCircle2, Compass, ExternalLink, Globe, ShieldCheck } from 'lucide-react';
 import type { PageRoute } from '../types';
+import { ADMIN_PORTFOLIO_URL } from '../components/Footer';
 
 interface AboutWebsitePageProps {
   onNavigate: (page: PageRoute) => void;
@@ -165,6 +166,16 @@ export const AboutWebsitePage: React.FC<AboutWebsitePageProps> = ({ onNavigate }
         >
           Send a Suggestion
         </button>
+        <a
+          href={ADMIN_PORTFOLIO_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-2 rounded-xl border border-violet-500/35 bg-violet-500/10 px-6 py-3 text-sm font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 transition-colors"
+        >
+          <Globe className="h-4 w-4" />
+          Admin&apos;s Portfolio
+          <ExternalLink className="h-3.5 w-3.5 opacity-80" />
+        </a>
       </div>
     </div>
   );

@@ -4,6 +4,7 @@ import {
   Download,
   Edit3,
   ExternalLink,
+  Eye,
   FileUp,
   FolderPlus,
   GraduationCap,
@@ -13,11 +14,13 @@ import {
   Mail,
   MessageSquare,
   Plus,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Trash2,
   Upload,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   AccentColor,
@@ -44,6 +47,7 @@ import {
   adminMarkFeedbackRead,
   adminSaveDepartment,
   adminSaveNote,
+  adminSaveSiteConfig,
   adminSaveTeacher,
   adminUpdateStudentStatus,
   subscribeAllFeedbackAdmin,
@@ -130,9 +134,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setLinkedInInput(serverConfig.adminLinkedInHandle || serverConfig.adminLinkedInUrl || '');
   }, [serverConfig.adminLinkedInHandle, serverConfig.adminLinkedInUrl]);
 
-  // Student filters
+  // Student filters & details modal
   const [studentSearch, setStudentSearch] = useState('');
   const [studentDeptFilter, setStudentDeptFilter] = useState('all');
+  const [studentProviderFilter, setStudentProviderFilter] = useState('all');
+  const [refreshingStudents, setRefreshingStudents] = useState(false);
+  const [selectedStudent, setSelectedStudent] = useState<UserProfile | null>(null);
 
   // Note form state
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -206,17 +213,48 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     }
   }, [dbDepartments, noteDeptId]);
 
+  const formatProviderLabel = (provider?: string): string => {
+    const p = (provider || '').toLowerCase();
+    if (p.includes('google')) return 'Google';
+    if (p.includes('phone')) return 'Phone OTP';
+    return 'Gmail & Pass';
+  };
+
+  const serverStudentUidSet = useMemo(
+    () => new Set(serverStudents.map((s) => s.uid)),
+    [serverStudents]
+  );
+
   const filteredStudents = useMemo(() => {
     const q = studentSearch.trim().toLowerCase();
     return students.filter((s) => {
       if (studentDeptFilter !== 'all' && s.departmentId !== studentDeptFilter) return false;
+      if (studentProviderFilter !== 'all') {
+        const label = formatProviderLabel(s.authProvider);
+        if (studentProviderFilter === 'google' && label !== 'Google') return false;
+        if (studentProviderFilter === 'email' && label !== 'Gmail & Pass') return false;
+        if (studentProviderFilter === 'phone' && label !== 'Phone OTP') return false;
+      }
       if (q) {
-        const hay = `${s.fullName} ${s.email} ${s.phone}`.toLowerCase();
+        const hay = `${s.fullName} ${s.email} ${s.phone} ${s.uid} ${formatProviderLabel(s.authProvider)}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [students, studentSearch, studentDeptFilter]);
+  }, [students, studentSearch, studentDeptFilter, studentProviderFilter]);
+
+  const handleRefreshStudents = async () => {
+    setRefreshingStudents(true);
+    try {
+      const list = await adminFetchServerStudents();
+      setServerStudents(list);
+      onNotify(`Synced ${list.length} student record${list.length === 1 ? '' : 's'}.`, 'success');
+    } catch {
+      onNotify('Could not refresh student list.', 'error');
+    } finally {
+      setRefreshingStudents(false);
+    }
+  };
 
   const totalDownloadsCount = useMemo(
     () => Math.max(stats.totalDownloads, notes.reduce((acc, n) => acc + (n.downloadCount || 0), 0)),
@@ -486,6 +524,13 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setSavingLinkedIn(true);
     try {
       const saved = await adminServerUpdateSiteProfile(linkedInInput);
+      if (authSource === 'firebase') {
+        await adminSaveSiteConfig({
+          adminLinkedInUrl: saved.adminLinkedInUrl,
+          adminLinkedInHandle: saved.adminLinkedInHandle,
+          auroraSettings,
+        }).catch(() => undefined);
+      }
       onRefreshConfig();
       onNotify(
         saved.adminLinkedInHandle
@@ -608,9 +653,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   ) : (
                     <ul className="divide-y divide-slate-200/70 dark:divide-slate-800/80 text-xs">
                       {students.slice(0, 5).map((s) => (
-                        <li key={s.uid} className="py-2.5">
-                          <p className="font-semibold text-slate-900 dark:text-white truncate">{s.fullName}</p>
-                          <p className="text-slate-500 dark:text-slate-400 truncate">{s.email || s.phone}</p>
+                        <li key={s.uid} className="py-2.5 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 dark:text-white truncate">{s.fullName}</p>
+                            <p className="text-slate-500 dark:text-slate-400 truncate">{s.email || s.phone}</p>
+                          </div>
+                          <span className="shrink-0 text-[11px] font-medium text-indigo-600 dark:text-cyan-400">
+                            {formatProviderLabel(s.authProvider)}
+                          </span>
                         </li>
                       ))}
                     </ul>
@@ -746,21 +796,21 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           {/* 2. STUDENT MANAGEMENT */}
           {activeTab === 'students' && (
             <div className="rounded-2xl glass-surface p-6 space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                 <div>
                   <h2 className="font-display text-xl font-bold text-slate-950 dark:text-white">
-                    Student Management
+                    All Registered Students ({students.length})
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Passwords are never stored or displayed. Manage student account status below.
+                    Includes every student registered via Google Sign-In, Gmail &amp; Password, or Phone OTP. Passwords are never stored in plain text.
                   </p>
                 </div>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     type="search"
                     value={studentSearch}
                     onChange={(e) => setStudentSearch(e.target.value)}
-                    placeholder="Search students..."
+                    placeholder="Search name, email, phone, UID..."
                     aria-label="Search students"
                     className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/80 px-3 py-2 text-xs text-slate-900 dark:text-white"
                   />
@@ -777,6 +827,26 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       </option>
                     ))}
                   </select>
+                  <select
+                    value={studentProviderFilter}
+                    onChange={(e) => setStudentProviderFilter(e.target.value)}
+                    aria-label="Filter students by sign-in method"
+                    className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/80 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                  >
+                    <option value="all">All Sign-In Methods</option>
+                    <option value="google">Google Sign-In</option>
+                    <option value="email">Gmail &amp; Pass</option>
+                    <option value="phone">Phone OTP</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleRefreshStudents}
+                    disabled={refreshingStudents}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/80 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingStudents ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
                 </div>
               </div>
 
@@ -784,10 +854,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
                     <tr>
-                      <th className="py-3 pr-4 font-semibold">Full Name</th>
-                      <th className="py-3 pr-4 font-semibold">Email / Phone</th>
-                      <th className="py-3 pr-4 font-semibold">Department</th>
-                      <th className="py-3 pr-4 font-semibold">Sem</th>
+                      <th className="py-3 pr-4 font-semibold">Student</th>
+                      <th className="py-3 pr-4 font-semibold">Email &amp; Phone</th>
+                      <th className="py-3 pr-4 font-semibold">Department &amp; Sem</th>
+                      <th className="py-3 pr-4 font-semibold">Sign-In Method</th>
+                      <th className="py-3 pr-4 font-semibold">Joined &amp; Activity</th>
                       <th className="py-3 pr-4 font-semibold">Status</th>
                       <th className="py-3 text-right font-semibold">Actions</th>
                     </tr>
@@ -795,28 +866,69 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
                     {filteredStudents.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-8 text-center text-slate-500 dark:text-slate-400">
-                          No registered student records found.
+                        <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-slate-400">
+                          No registered student records match your filter.
                         </td>
                       </tr>
                     ) : (
                       filteredStudents.map((s) => {
-                        const deptName =
-                          departments.find((d) => d.id === s.departmentId)?.shortCode || s.departmentId || '—';
+                        const dept = departments.find((d) => d.id === s.departmentId);
+                        const deptLabel = dept?.name || s.departmentId || '—';
+                        const providerLabel = formatProviderLabel(s.authProvider);
+                        const inServerDb = serverStudentUidSet.has(s.uid);
                         return (
-                          <tr key={s.uid} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40">
-                            <td className="py-3 pr-4 font-semibold text-slate-900 dark:text-white">
-                              {s.fullName}
+                          <tr key={s.uid} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40 align-top">
+                            <td className="py-3 pr-4">
+                              <div className="flex items-center gap-2.5">
+                                {s.photoUrl ? (
+                                  <img
+                                    src={s.photoUrl}
+                                    alt={s.fullName}
+                                    referrerPolicy="no-referrer"
+                                    className="h-8 w-8 rounded-lg object-cover shrink-0 bg-slate-200 dark:bg-slate-800"
+                                  />
+                                ) : (
+                                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15 font-display text-xs font-bold text-indigo-600 dark:text-cyan-300">
+                                    {(s.fullName || 'S').charAt(0).toUpperCase()}
+                                  </span>
+                                )}
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-slate-900 dark:text-white">
+                                    {s.fullName}
+                                  </p>
+                                  <p className="font-mono-num text-[11px] text-slate-400 truncate max-w-[140px]" title={s.uid}>
+                                    ID: {s.uid}
+                                  </p>
+                                </div>
+                              </div>
                             </td>
                             <td className="py-3 pr-4 text-slate-600 dark:text-slate-300">
-                              <div>{s.email || '—'}</div>
-                              {s.phone && <div className="text-[11px] text-slate-400">{s.phone}</div>}
+                              <div className="font-medium text-slate-800 dark:text-slate-100">{s.email || '—'}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {s.phone ? s.phone : 'No phone provided'}
+                              </div>
                             </td>
-                            <td className="py-3 pr-4 text-slate-600 dark:text-slate-300">{deptName}</td>
-                            <td className="py-3 pr-4 font-mono-num text-slate-600 dark:text-slate-300">
-                              Sem {s.semester}
+                            <td className="py-3 pr-4 text-slate-600 dark:text-slate-300">
+                              <div className="font-medium text-slate-800 dark:text-slate-100">{deptLabel}</div>
+                              <div className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+                                Semester {s.semester}
+                              </div>
                             </td>
-                            <td className="py-3 pr-4">
+                            <td className="py-3 pr-4 whitespace-nowrap">
+                              <span className="font-semibold text-indigo-600 dark:text-cyan-400">
+                                {providerLabel}
+                              </span>
+                            </td>
+                            <td className="py-3 pr-4 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                              <div className="font-mono-num text-[11px]">
+                                Joined: {formatTimestampDate(s.createdAt)}
+                              </div>
+                              <div className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+                                Last active: {formatTimestampDate(s.lastLoginAt || s.updatedAt || s.createdAt)}
+                                {typeof s.downloadCount === 'number' ? ` · ${s.downloadCount} dl` : ''}
+                              </div>
+                            </td>
+                            <td className="py-3 pr-4 whitespace-nowrap">
                               <span
                                 className={
                                   s.status === 'active'
@@ -827,20 +939,39 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                 {s.status === 'active' ? 'Active' : 'Suspended'}
                               </span>
                             </td>
-                            <td className="py-3 text-right space-x-2 whitespace-nowrap">
+                            <td className="py-3 text-right space-x-2.5 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedStudent(s)}
+                                className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-200 hover:underline"
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                                Details
+                              </button>
                               {s.uid !== (firebaseUser?.uid || profile?.uid) && (
                                 <>
                                   <button
                                     type="button"
                                     onClick={() => {
                                       const nextStatus = s.status === 'active' ? 'suspended' : 'active';
-                                      const op = s.uid.startsWith('srv_')
-                                        ? adminUpdateServerStudentStatus(s.uid, nextStatus).then(() =>
+                                      const ops: Promise<unknown>[] = [];
+                                      if (inServerDb) {
+                                        ops.push(
+                                          adminUpdateServerStudentStatus(s.uid, nextStatus).then(() =>
                                             adminFetchServerStudents().then(setServerStudents)
                                           )
-                                        : adminUpdateStudentStatus(s.uid, nextStatus);
-                                      void op
-                                        .then(() => onNotify('Student status updated.', 'success'))
+                                        );
+                                      }
+                                      if (authSource === 'firebase' && !s.uid.startsWith('srv_')) {
+                                        ops.push(adminUpdateStudentStatus(s.uid, nextStatus));
+                                      }
+                                      void Promise.all(ops)
+                                        .then(() => {
+                                          if (selectedStudent?.uid === s.uid) {
+                                            setSelectedStudent({ ...s, status: nextStatus });
+                                          }
+                                          onNotify('Student status updated.', 'success');
+                                        })
                                         .catch(() => onNotify('Could not update status.', 'error'));
                                     }}
                                     className="font-semibold text-indigo-600 dark:text-cyan-400 hover:underline"
@@ -850,13 +981,24 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      const op = s.uid.startsWith('srv_')
-                                        ? adminDeleteServerStudent(s.uid).then(() =>
+                                      const ops: Promise<unknown>[] = [];
+                                      if (inServerDb) {
+                                        ops.push(
+                                          adminDeleteServerStudent(s.uid).then(() =>
                                             adminFetchServerStudents().then(setServerStudents)
                                           )
-                                        : adminDeleteStudent(s.uid);
-                                      void op
-                                        .then(() => onNotify('Student profile removed.', 'success'))
+                                        );
+                                      }
+                                      if (authSource === 'firebase' && !s.uid.startsWith('srv_')) {
+                                        ops.push(adminDeleteStudent(s.uid));
+                                      }
+                                      void Promise.all(ops)
+                                        .then(() => {
+                                          if (selectedStudent?.uid === s.uid) {
+                                            setSelectedStudent(null);
+                                          }
+                                          onNotify('Student profile removed.', 'success');
+                                        })
                                         .catch(() => onNotify('Could not remove student.', 'error'));
                                     }}
                                     className="font-semibold text-rose-600 dark:text-rose-400 hover:underline"
@@ -873,6 +1015,120 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   </tbody>
                 </table>
               </div>
+
+              {selectedStudent && (
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={`Student details for ${selectedStudent.fullName}`}
+                  className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
+                  onClick={() => setSelectedStudent(null)}
+                >
+                  <div
+                    className="w-full max-w-lg rounded-3xl glass-surface-elevated p-6 sm:p-7 shadow-2xl space-y-5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        {selectedStudent.photoUrl ? (
+                          <img
+                            src={selectedStudent.photoUrl}
+                            alt={selectedStudent.fullName}
+                            referrerPolicy="no-referrer"
+                            className="h-12 w-12 rounded-2xl object-cover bg-slate-200 dark:bg-slate-800"
+                          />
+                        ) : (
+                          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-500/15 font-display text-lg font-bold text-indigo-600 dark:text-cyan-300">
+                            {(selectedStudent.fullName || 'S').charAt(0).toUpperCase()}
+                          </span>
+                        )}
+                        <div>
+                          <h3 className="font-display text-lg font-bold text-slate-950 dark:text-white">
+                            {selectedStudent.fullName}
+                          </h3>
+                          <p className="text-xs text-indigo-600 dark:text-cyan-400 font-medium">
+                            {formatProviderLabel(selectedStudent.authProvider)} ·{' '}
+                            {selectedStudent.status === 'active' ? 'Active Account' : 'Suspended'}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedStudent(null)}
+                        aria-label="Close student details"
+                        className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Email Address</dt>
+                        <dd className="mt-1 font-semibold text-slate-900 dark:text-white break-all">
+                          {selectedStudent.email || '—'}
+                        </dd>
+                      </div>
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Phone Number</dt>
+                        <dd className="mt-1 font-semibold text-slate-900 dark:text-white">
+                          {selectedStudent.phone || 'Not provided'}
+                        </dd>
+                      </div>
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Department</dt>
+                        <dd className="mt-1 font-semibold text-slate-900 dark:text-white">
+                          {departments.find((d) => d.id === selectedStudent.departmentId)?.name ||
+                            selectedStudent.departmentId ||
+                            '—'}
+                        </dd>
+                      </div>
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Semester</dt>
+                        <dd className="mt-1 font-mono-num font-semibold text-slate-900 dark:text-white">
+                          Semester {selectedStudent.semester}
+                        </dd>
+                      </div>
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Sign-In Method</dt>
+                        <dd className="mt-1 font-semibold text-slate-900 dark:text-white">
+                          {formatProviderLabel(selectedStudent.authProvider)} ({selectedStudent.authProvider})
+                        </dd>
+                      </div>
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Notes Downloaded</dt>
+                        <dd className="mt-1 font-mono-num font-semibold text-slate-900 dark:text-white">
+                          {typeof selectedStudent.downloadCount === 'number'
+                            ? selectedStudent.downloadCount
+                            : 0}
+                        </dd>
+                      </div>
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Registered Date</dt>
+                        <dd className="mt-1 font-mono-num font-semibold text-slate-900 dark:text-white">
+                          {formatTimestampDate(selectedStudent.createdAt)}
+                        </dd>
+                      </div>
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Last Active</dt>
+                        <dd className="mt-1 font-mono-num font-semibold text-slate-900 dark:text-white">
+                          {formatTimestampDate(
+                            selectedStudent.lastLoginAt ||
+                              selectedStudent.updatedAt ||
+                              selectedStudent.createdAt
+                          )}
+                        </dd>
+                      </div>
+                      <div className="sm:col-span-2 rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+                        <dt className="text-slate-500 dark:text-slate-400">Student Account UID</dt>
+                        <dd className="mt-1 font-mono-num text-[11px] font-semibold text-slate-900 dark:text-white break-all">
+                          {selectedStudent.uid}
+                        </dd>
+                      </div>
+                    </dl>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

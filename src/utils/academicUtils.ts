@@ -1,4 +1,4 @@
-import type { AllowedFileType, Department, NoteRecord } from '../types';
+import type { AllowedFileType, Department, NoteRecord } from '../types.ts';
 
 export const ALLOWED_FILE_TYPES: AllowedFileType[] = [
   'PDF',

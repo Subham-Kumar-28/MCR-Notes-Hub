@@ -11,8 +11,10 @@ export interface ServerStudentRecord {
   semester: number;
   role: 'student';
   status: 'active' | 'suspended';
-  authProvider: 'email-password';
-  passwordHash: string;
+  authProvider: string;
+  photoUrl?: string;
+  passwordHash: string | null;
+  lastLoginAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -35,7 +37,10 @@ export interface PublicStudentProfile {
   semester: number;
   role: 'student' | 'admin';
   status: 'active' | 'suspended';
-  authProvider: 'email-password';
+  authProvider: string;
+  photoUrl?: string;
+  lastLoginAt?: string;
+  downloadCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -51,14 +56,59 @@ export interface SessionTokenPayload {
   uid: string;
   email: string;
   role: 'student' | 'admin';
+  fullName?: string;
+  departmentId?: string;
+  semester?: number;
   iat: number;
   exp: number;
 }
 
 const TOKEN_PREFIX = 'mcr1';
-const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
+export const PERSISTENT_SESSION_TTL_SECONDS = 365 * 24 * 60 * 60; // 365 days (sliding renewal until manual logout)
+const SESSION_TTL_SECONDS = PERSISTENT_SESSION_TTL_SECONDS;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const SAFE_DEPT_REGEX = /^[a-zA-Z0-9_\-]{1,128}$/;
+
+export function derivePersistentSessionSecret(options: {
+  envSessionSecret?: string;
+  firebaseProjectId?: string;
+  firebaseAppId?: string;
+  firebaseApiKey?: string;
+  primaryAdminEmail?: string;
+  envAdminPassword?: string;
+}): string {
+  const explicit = options.envSessionSecret?.trim();
+  if (explicit && explicit.length >= 16) {
+    return explicit;
+  }
+  const seedMaterial = [
+    'mcr-notes-hub-persistent-session-v1',
+    options.firebaseProjectId || '',
+    options.firebaseAppId || '',
+    options.firebaseApiKey || '',
+    (options.primaryAdminEmail || '').trim().toLowerCase(),
+    options.envAdminPassword?.trim() || '',
+  ].join('|');
+  return crypto.createHash('sha256').update(seedMaterial, 'utf8').digest('hex');
+}
+
+export function parseCookieHeader(cookieHeader?: string): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[key] = rawVal;
+    }
+  }
+  return cookies;
+}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -88,7 +138,14 @@ function timingSafeCompareStrings(a: string, b: string): boolean {
 }
 
 export function signSessionToken(
-  data: { uid: string; email: string; role: 'student' | 'admin' },
+  data: {
+    uid: string;
+    email: string;
+    role: 'student' | 'admin';
+    fullName?: string;
+    departmentId?: string;
+    semester?: number;
+  },
   secret: string,
   nowSec = Math.floor(Date.now() / 1000),
   ttlSec = SESSION_TTL_SECONDS
@@ -97,6 +154,9 @@ export function signSessionToken(
     uid: data.uid,
     email: data.email,
     role: data.role,
+    ...(data.fullName ? { fullName: data.fullName.slice(0, 120) } : {}),
+    ...(data.departmentId ? { departmentId: data.departmentId.slice(0, 128) } : {}),
+    ...(typeof data.semester === 'number' ? { semester: data.semester } : {}),
     iat: nowSec,
     exp: nowSec + ttlSec,
   };
@@ -142,7 +202,10 @@ export function verifySessionToken(
   }
 }
 
-export function toPublicStudentProfile(rec: ServerStudentRecord): PublicStudentProfile {
+export function toPublicStudentProfile(
+  rec: ServerStudentRecord,
+  downloadCount?: number
+): PublicStudentProfile {
   return {
     uid: rec.uid,
     fullName: rec.fullName,
@@ -152,7 +215,10 @@ export function toPublicStudentProfile(rec: ServerStudentRecord): PublicStudentP
     semester: rec.semester,
     role: 'student',
     status: rec.status,
-    authProvider: rec.authProvider,
+    authProvider: rec.authProvider || 'email-password',
+    photoUrl: rec.photoUrl || undefined,
+    lastLoginAt: rec.lastLoginAt || rec.updatedAt || rec.createdAt,
+    downloadCount: typeof downloadCount === 'number' ? downloadCount : undefined,
     createdAt: rec.createdAt,
     updatedAt: rec.updatedAt,
   };
@@ -370,13 +436,107 @@ export class StudentAuthStore {
       status: 'active',
       authProvider: 'email-password',
       passwordHash: hashPassword(password),
+      lastLoginAt: now,
       createdAt: now,
       updatedAt: now,
     };
 
     this.data.students.unshift(record);
     this.persist();
-    return { ok: true, student: toPublicStudentProfile(record) };
+    return { ok: true, student: toPublicStudentProfile(record, 0) };
+  }
+
+  syncExternalStudent(input: {
+    uid: string;
+    fullName?: string;
+    email?: string;
+    phone?: string;
+    departmentId?: string;
+    semester?: number;
+    authProvider?: string;
+    photoUrl?: string;
+  }): { student: PublicStudentProfile; created: boolean } {
+    const uid = String(input.uid || '').trim().slice(0, 128);
+    const email = String(input.email || '').trim().toLowerCase().slice(0, 200);
+    const rawProvider = String(input.authProvider || 'google.com').trim().slice(0, 40) || 'google.com';
+    const safePhoto =
+      typeof input.photoUrl === 'string' && /^https?:\/\//i.test(input.photoUrl.trim())
+        ? input.photoUrl.trim().slice(0, 500)
+        : '';
+    const now = new Date().toISOString();
+
+    const idx = this.data.students.findIndex(
+      (s) => s.uid === uid || (email.length > 0 && s.email === email && s.passwordHash === null)
+    );
+
+    if (idx !== -1) {
+      const existing = this.data.students[idx];
+      const nextName =
+        typeof input.fullName === 'string' && input.fullName.trim().length >= 2
+          ? input.fullName.trim().slice(0, 120)
+          : existing.fullName;
+      const nextPhone =
+        typeof input.phone === 'string' && input.phone.trim().length > 0
+          ? input.phone.trim().slice(0, 25)
+          : existing.phone;
+      const nextDept =
+        typeof input.departmentId === 'string' && SAFE_DEPT_REGEX.test(input.departmentId.trim())
+          ? input.departmentId.trim()
+          : existing.departmentId;
+      const rawSem = Number(input.semester);
+      const nextSem =
+        Number.isInteger(rawSem) && rawSem >= 1 && rawSem <= 12 ? rawSem : existing.semester;
+
+      const updated: ServerStudentRecord = {
+        ...existing,
+        uid: uid || existing.uid,
+        fullName: nextName,
+        email: email || existing.email,
+        phone: nextPhone,
+        departmentId: nextDept,
+        semester: nextSem,
+        authProvider: rawProvider || existing.authProvider,
+        photoUrl: safePhoto || existing.photoUrl,
+        lastLoginAt: now,
+        updatedAt: now,
+      };
+      this.data.students[idx] = updated;
+      this.persist();
+      const dlCount = this.data.downloads.filter((d) => d.userUid === updated.uid).length;
+      return { student: toPublicStudentProfile(updated, dlCount), created: false };
+    }
+
+    const fallbackName =
+      typeof input.fullName === 'string' && input.fullName.trim().length >= 2
+        ? input.fullName.trim().slice(0, 120)
+        : email
+        ? email.split('@')[0].slice(0, 120)
+        : 'MCR Student';
+    const rawDept = String(input.departmentId || 'bsc-aiml').trim();
+    const departmentId = SAFE_DEPT_REGEX.test(rawDept) ? rawDept : 'bsc-aiml';
+    const rawSem = Number(input.semester);
+    const semester = Number.isInteger(rawSem) && rawSem >= 1 && rawSem <= 12 ? rawSem : 1;
+
+    const record: ServerStudentRecord = {
+      uid,
+      fullName: fallbackName,
+      email,
+      phone: String(input.phone || '').trim().slice(0, 25),
+      departmentId,
+      semester,
+      role: 'student',
+      status: 'active',
+      authProvider: rawProvider,
+      photoUrl: safePhoto || undefined,
+      passwordHash: null,
+      lastLoginAt: now,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.data.students.unshift(record);
+    this.persist();
+    return { student: toPublicStudentProfile(record, 0), created: true };
   }
 
   authenticateStudent(
@@ -392,7 +552,8 @@ export class StudentAuthStore {
       return { ok: false, status: 401, error: 'Incorrect email or password.' };
     }
 
-    const found = this.data.students.find((s) => s.email === email);
+    const idx = this.data.students.findIndex((s) => s.email === email);
+    const found = idx !== -1 ? this.data.students[idx] : undefined;
     if (!found) {
       return {
         ok: false,
@@ -400,6 +561,16 @@ export class StudentAuthStore {
         code: 'ACCOUNT_NOT_REGISTERED',
         error:
           'You are not registered yet. New students must register on MCR Notes Hub first before logging in.',
+      };
+    }
+
+    if (!found.passwordHash) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'USE_PROVIDER_LOGIN',
+        error:
+          'This email is registered with Google Sign-In. Please click the Google tab to log in.',
       };
     }
 
@@ -415,12 +586,26 @@ export class StudentAuthStore {
       };
     }
 
-    return { ok: true, student: toPublicStudentProfile(found) };
+    const now = new Date().toISOString();
+    this.data.students[idx] = { ...found, lastLoginAt: now };
+    this.persist();
+
+    const dlCount = this.data.downloads.filter((d) => d.userUid === found.uid).length;
+    return { ok: true, student: toPublicStudentProfile(this.data.students[idx], dlCount) };
+  }
+
+  getStudentByUid(uid: string): PublicStudentProfile | null {
+    const found = this.data.students.find((s) => s.uid === uid);
+    if (!found) return null;
+    const dlCount = this.data.downloads.filter((d) => d.userUid === found.uid).length;
+    return toPublicStudentProfile(found, dlCount);
   }
 
   getActiveStudentByUid(uid: string): PublicStudentProfile | null {
     const found = this.data.students.find((s) => s.uid === uid && s.status === 'active');
-    return found ? toPublicStudentProfile(found) : null;
+    if (!found) return null;
+    const dlCount = this.data.downloads.filter((d) => d.userUid === found.uid).length;
+    return toPublicStudentProfile(found, dlCount);
   }
 
   updateStudentProfile(
@@ -458,7 +643,11 @@ export class StudentAuthStore {
   }
 
   listAllStudents(): PublicStudentProfile[] {
-    return this.data.students.map(toPublicStudentProfile);
+    const counts = new Map<string, number>();
+    for (const dl of this.data.downloads) {
+      counts.set(dl.userUid, (counts.get(dl.userUid) || 0) + 1);
+    }
+    return this.data.students.map((rec) => toPublicStudentProfile(rec, counts.get(rec.uid) || 0));
   }
 
   updateStudentStatus(uid: string, status: 'active' | 'suspended'): PublicStudentProfile | null {

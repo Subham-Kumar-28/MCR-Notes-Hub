@@ -13,7 +13,7 @@ import {
   type ConfirmationResult,
   type User,
 } from 'firebase/auth';
-import { auth, googleProvider } from '../lib/firebase';
+import { auth, authPersistenceReady, googleProvider } from '../lib/firebase';
 import {
   createOrSyncStudentProfile,
   getUserProfile,
@@ -23,9 +23,11 @@ import {
   claimServerAdminPassword,
   getServerAuthToken,
   serverLoginAccount,
+  serverLogoutSession,
   serverRegisterStudent,
   serverUpdateStudentProfile,
   setServerAuthToken,
+  syncFirebaseStudentToServer,
   verifyServerSession,
 } from '../lib/fileApi';
 import type { UserProfile } from '../types';
@@ -96,17 +98,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       (authSource === 'server' && profile)
   );
 
+  const restorePersistedServerSession = useCallback(async (): Promise<boolean> => {
+    const session = await verifyServerSession();
+    if (session && session.profile) {
+      if (session.token) {
+        setServerAuthToken(session.token);
+      }
+      setProfile(session.profile);
+      setAuthSource('server');
+      setIsAdmin(Boolean(session.isAdmin));
+      return true;
+    }
+    if (getServerAuthToken()) {
+      // Clear stale/revoked token if server rejected it
+      setServerAuthToken(null);
+    }
+    setProfile(null);
+    setAuthSource(null);
+    setIsAdmin(false);
+    return false;
+  }, []);
+
   const hydrateUser = useCallback(
     async (
       user: User | null,
       extra?: { fullName?: string; departmentId?: string; semester?: number; phone?: string }
     ): Promise<boolean> => {
       if (!user) {
-        if (!getServerAuthToken()) {
-          setProfile(null);
-          setAuthSource(null);
-          setIsAdmin(false);
-        }
+        await restorePersistedServerSession();
         return false;
       }
 
@@ -126,12 +145,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const adminFlag = Boolean(session?.isAdmin);
       setIsAdmin(adminFlag);
 
+      let resolvedProfile: UserProfile | null = null;
+      const provider = user.providerData?.[0]?.providerId || 'firebase';
       try {
         const existing = await getUserProfile(user.uid);
         if (existing) {
+          resolvedProfile = existing;
           setProfile(existing);
         } else {
-          const provider = user.providerData?.[0]?.providerId || 'firebase';
           const created = await createOrSyncStudentProfile({
             uid: user.uid,
             fullName: extra?.fullName || user.displayName || user.email?.split('@')[0] || 'MCR Student',
@@ -142,31 +163,67 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             authProvider: provider,
             isAdminAccount: adminFlag,
           });
+          resolvedProfile = created;
           setProfile(created);
         }
       } catch (err) {
         console.error('Could not sync student profile:', err);
       }
 
+      // Always sync verified non-admin Firebase students (Google, Phone OTP, Email) into the Admin Database
+      if (!adminFlag) {
+        const synced = await syncFirebaseStudentToServer({
+          fullName:
+            resolvedProfile?.fullName ||
+            extra?.fullName ||
+            user.displayName ||
+            user.email?.split('@')[0] ||
+            'MCR Student',
+          phone: resolvedProfile?.phone || extra?.phone || user.phoneNumber || '',
+          departmentId: resolvedProfile?.departmentId || extra?.departmentId || 'bsc-aiml',
+          semester: resolvedProfile?.semester || extra?.semester || 1,
+          authProvider: resolvedProfile?.authProvider || provider,
+          photoUrl: user.photoURL || undefined,
+        });
+        if (synced && !resolvedProfile) {
+          setProfile(synced);
+        } else if (synced && resolvedProfile && synced.status === 'suspended') {
+          setProfile({ ...resolvedProfile, status: 'suspended' });
+        }
+      }
+
       return adminFlag;
     },
-    []
+    [restorePersistedServerSession]
   );
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      await hydrateUser(user);
-      setAuthLoading(false);
+    let active = true;
+    let unsub: (() => void) | undefined;
+
+    void authPersistenceReady.then(() => {
+      if (!active) return;
+      unsub = onAuthStateChanged(auth, async (user) => {
+        if (!active) return;
+        setFirebaseUser(user);
+        await hydrateUser(user);
+        if (active) {
+          setAuthLoading(false);
+        }
+      });
     });
-    return () => unsub();
+
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
   }, [hydrateUser]);
 
   const refreshProfile = useCallback(async () => {
     if (authSource === 'server') {
       const session = await verifyServerSession();
-      if (session && 'profile' in session && (session as { profile?: UserProfile }).profile) {
-        setProfile((session as { profile: UserProfile }).profile);
+      if (session?.profile) {
+        setProfile(session.profile);
       }
       return;
     }
@@ -193,6 +250,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Please sign in to update your profile.');
       }
       await updateOwnStudentProfile(auth.currentUser.uid, updates);
+      await syncFirebaseStudentToServer({
+        fullName: updates.fullName,
+        phone: updates.phone,
+        departmentId: updates.departmentId,
+        semester: updates.semester,
+        authProvider: auth.currentUser.providerData?.[0]?.providerId || 'firebase',
+        photoUrl: auth.currentUser.photoURL || undefined,
+      });
       await refreshProfile();
     },
     [authSource, refreshProfile]
@@ -265,8 +330,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { needsVerification: false, isAdmin: Boolean(serverRes.isAdmin) };
       } catch (serverErr) {
         const serverCode = getErrorCode(serverErr);
-        // Surface explicit Admin setup prompt or suspended account error directly
-        if (serverCode === 'ADMIN_SETUP_REQUIRED') {
+        // Surface explicit Admin setup prompt or provider-login hint directly
+        if (serverCode === 'ADMIN_SETUP_REQUIRED' || serverCode === 'USE_PROVIDER_LOGIN') {
           throw serverErr;
         }
         // Otherwise try Firebase Email/Password auth in case the account was registered via Firebase Console provider
@@ -362,7 +427,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    setServerAuthToken(null);
+    await serverLogoutSession();
     setAuthSource(null);
     setProfile(null);
     setIsAdmin(false);

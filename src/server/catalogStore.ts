@@ -1,12 +1,12 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { INITIAL_DEPARTMENTS, normalizeLinkedInProfile, slugifyId } from '../utils/academicUtils';
+import { INITIAL_DEPARTMENTS, normalizeLinkedInProfile, slugifyId } from '../utils/academicUtils.ts';
 import {
   DEFAULT_AURORA_SETTINGS,
   normalizeAuroraSettings,
   type AuroraSettings,
-} from '../utils/auroraConfig';
+} from '../utils/auroraConfig.ts';
 import type {
   AccentColor,
   AllowedFileType,
@@ -15,7 +15,7 @@ import type {
   NoteRecord,
   SubjectRecord,
   TeacherProfile,
-} from '../types';
+} from '../types.ts';
 
 interface SiteProfileData {
   adminLinkedInUrl: string | null;

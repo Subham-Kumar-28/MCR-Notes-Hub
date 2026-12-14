@@ -1,6 +1,8 @@
 import React from 'react';
-import { BookOpen, ExternalLink, Linkedin, Mail, MapPin } from 'lucide-react';
+import { BookOpen, ExternalLink, Globe, Linkedin, Mail, MapPin } from 'lucide-react';
 import type { PageRoute, PublicServerConfig } from '../types';
+
+export const ADMIN_PORTFOLIO_URL = 'https://subham-kumar-portfolio.ai.studio';
 
 interface FooterProps {
   onNavigate: (page: PageRoute) => void;
@@ -162,6 +164,17 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate, onOpenLegal, serverC
                   <span>LinkedIn ID can be added in Admin Console</span>
                 </p>
               )}
+              <a
+                href={ADMIN_PORTFOLIO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="footer-admin-portfolio-link"
+                className="inline-flex items-center gap-2 font-medium text-violet-700 dark:text-cyan-400 hover:underline"
+              >
+                <Globe className="h-4 w-4 shrink-0" />
+                <span>Admin&apos;s Portfolio</span>
+                <ExternalLink className="h-3 w-3 shrink-0 opacity-75" />
+              </a>
               <div className="pt-2 flex flex-col items-start gap-2">
                 <button
                   type="button"

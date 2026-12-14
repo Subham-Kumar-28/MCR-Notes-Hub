@@ -185,6 +185,24 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidSiteConfig(data) {
+      return data.keys().hasAll(['adminLinkedInUrl', 'adminLinkedInHandle', 'auroraSettings', 'updatedAt']) &&
+        data.keys().hasOnly(['adminLinkedInUrl', 'adminLinkedInHandle', 'auroraSettings', 'updatedAt']) &&
+        data.adminLinkedInUrl is string && data.adminLinkedInUrl.size() <= 200 &&
+        data.adminLinkedInHandle is string && data.adminLinkedInHandle.size() <= 100 &&
+        data.auroraSettings is map &&
+        data.auroraSettings.keys().hasAll(['enabled', 'preset', 'darkIntensity', 'lightIntensity', 'motionSpeed']) &&
+        data.auroraSettings.keys().hasOnly(['enabled', 'preset', 'darkIntensity', 'lightIntensity', 'motionSpeed']) &&
+        data.auroraSettings.enabled is bool &&
+        data.auroraSettings.preset in ['northern', 'prism', 'oceanic', 'solar'] &&
+        data.auroraSettings.darkIntensity is int &&
+        data.auroraSettings.darkIntensity >= 0 && data.auroraSettings.darkIntensity <= 100 &&
+        data.auroraSettings.lightIntensity is int &&
+        data.auroraSettings.lightIntensity >= 0 && data.auroraSettings.lightIntensity <= 100 &&
+        data.auroraSettings.motionSpeed in ['still', 'calm', 'flowing', 'vivid'] &&
+        data.updatedAt is timestamp;
+    }
+
     // Collection 1: Users (PII Isolated - Owner or Admin only)
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
@@ -402,6 +420,24 @@ service cloud.firestore {
             incoming().totalDownloads == existing().totalDownloads + 1
           )
         );
+      allow delete: if false;
+    }
+
+    // Collection 10: Permanent Public Site Configuration (LinkedIn & Aurora Glow, Admin write only)
+    match /siteConfig/{configId} {
+      allow get: if configId == 'public';
+      allow list: if false;
+      allow create: if configId == 'public' &&
+        isAdmin() &&
+        isValidSiteConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if configId == 'public' &&
+        isAdmin() &&
+        isValidSiteConfig(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'adminLinkedInUrl', 'adminLinkedInHandle', 'auroraSettings', 'updatedAt'
+        ]);
       allow delete: if false;
     }
   }
